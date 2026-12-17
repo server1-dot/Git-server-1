@@ -1,5 +1,15 @@
 
 {
+"ratelimits": [
+  {
+    "name": "CHAT_RATE_LIMIT",
+    "namespace_id": "1001",
+    "simple": {
+      "limit": 60,
+      "period": 10
+    }
+  }
+],
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "server1",
   "main": "src/index.js",
