@@ -6,10 +6,7 @@ const corsHeaders = {
 };
 
 function json(data, status = 200) {
-  return Response.json(data, {
-    status,
-    headers: corsHeaders
-  });
+  return Response.json(data, { status, headers: corsHeaders });
 }
 
 export class ChatRoom {
@@ -46,8 +43,12 @@ export class ChatRoom {
   async fetch(request) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/ws") {
+      return this.connectWebSocket(request, url);
+    }
+
     if (request.method === "POST" && url.pathname === "/send") {
-      return this.send(request);
+      return this.sendHTTP(request);
     }
 
     if (request.method === "GET" && url.pathname === "/messages") {
@@ -57,34 +58,101 @@ export class ChatRoom {
     return json({ error: "Route not found" }, 404);
   }
 
-  async send(request) {
-    let data;
-
-    try {
-      data = await request.json();
-    } catch {
-      return json({ error: "Invalid JSON" }, 400);
+  connectWebSocket(request, url) {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return json({ error: "WebSocket upgrade required" }, 426);
     }
 
-    const username = String(data.username || "").trim();
-    const message = String(data.message || "").trim();
-    const recipient = String(data.recipient || "").trim();
+    const username = url.searchParams.get("username") || "";
 
     if (!/^[a-zA-Z0-9_]{1,24}$/.test(username)) {
       return json({ error: "Invalid username" }, 400);
     }
 
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ username });
+
+    const history = this.getHistory(username);
+
+    server.send(JSON.stringify({
+      type: "history",
+      messages: history
+    }));
+
+    return new Response(null, {
+      status: 101,
+      webSocket: client
+    });
+  }
+
+  webSocketMessage(ws, rawMessage) {
+    let data;
+
+    try {
+      data = JSON.parse(rawMessage);
+    } catch {
+      ws.send(JSON.stringify({ type: "error", error: "Invalid JSON" }));
+      return;
+    }
+
+    if (data.type !== "send") return;
+
+    const attachment = ws.deserializeAttachment();
+    const username = attachment?.username;
+
+    if (!username) {
+      ws.send(JSON.stringify({ type: "error", error: "Invalid connection" }));
+      return;
+    }
+
+    const result = this.insertMessage({
+      username,
+      message: data.message,
+      recipient: data.recipient || ""
+    });
+
+    if (!result.success) {
+      ws.send(JSON.stringify({
+        type: "error",
+        error: result.error
+      }));
+      return;
+    }
+
+    this.broadcast(result.message);
+  }
+
+  webSocketClose(ws) {
+    // Cloudflare removes the closed socket automatically.
+  }
+
+  webSocketError(ws) {
+    // Cloudflare handles the failed connection.
+  }
+
+  insertMessage(data) {
+    const username = String(data.username || "").trim();
+    const message = String(data.message || "").trim();
+    const recipient = String(data.recipient || "").trim();
+
+    if (!/^[a-zA-Z0-9_]{1,24}$/.test(username)) {
+      return { success: false, error: "Invalid username" };
+    }
+
     if (!message || message.length > 500) {
-      return json({ error: "Message must be 1-500 characters" }, 400);
+      return { success: false, error: "Message must be 1-500 characters" };
     }
 
     if (recipient && !/^[a-zA-Z0-9_]{1,24}$/.test(recipient)) {
-      return json({ error: "Invalid recipient" }, 400);
+      return { success: false, error: "Invalid recipient" };
     }
 
     const now = Date.now();
 
-    // Allow up to 8 messages per username every 10 seconds.
     this.sql.exec(
       "DELETE FROM rate_events WHERE created_at < ?",
       now - 10000
@@ -96,7 +164,7 @@ export class ChatRoom {
     ).toArray()[0].total;
 
     if (count >= 8) {
-      return json({ error: "Rate limit exceeded" }, 429);
+      return { success: false, error: "Rate limit exceeded" };
     }
 
     this.sql.exec(
@@ -119,7 +187,6 @@ export class ChatRoom {
       now
     ).toArray()[0];
 
-    // Retain only the latest 1,000 messages.
     this.sql.exec(`
       DELETE FROM messages
       WHERE id NOT IN (
@@ -129,21 +196,67 @@ export class ChatRoom {
       )
     `);
 
+    return {
+      success: true,
+      message: {
+        id: result.id,
+        username,
+        message,
+        recipient: recipient || null,
+        private: isPrivate,
+        timestamp: now
+      }
+    };
+  }
+
+  broadcast(message) {
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const attachment = ws.deserializeAttachment();
+        const username = attachment?.username;
+
+        if (
+          !message.private ||
+          username === message.username ||
+          username === message.recipient
+        ) {
+          ws.send(JSON.stringify({
+            type: "message",
+            message
+          }));
+        }
+      } catch {
+        // Ignore sockets that have closed.
+      }
+    }
+  }
+
+  async sendHTTP(request) {
+    let data;
+
+    try {
+      data = await request.json();
+    } catch {
+      return json({ error: "Invalid JSON" }, 400);
+    }
+
+    const result = this.insertMessage(data);
+
+    if (!result.success) {
+      return json({ error: result.error }, 400);
+    }
+
+    this.broadcast(result.message);
+
     return json({
       success: true,
-      id: result.id,
-      private: isPrivate
+      id: result.message.id,
+      private: result.message.private
     });
   }
 
-  async getMessages(url) {
-    const username = url.searchParams.get("username") || "";
-
-    if (!/^[a-zA-Z0-9_]{1,24}$/.test(username)) {
-      return json({ error: "Valid username required" }, 400);
-    }
-
-    const messages = this.sql.exec(
+  getHistory(username) {
+    return this.sql.exec(
       `SELECT id, username, message, recipient,
               is_private, created_at
        FROM messages
@@ -154,18 +267,26 @@ export class ChatRoom {
        LIMIT 1000`,
       username,
       username
-    ).toArray();
+    ).toArray().reverse().map(m => ({
+      id: m.id,
+      username: m.username,
+      message: m.message,
+      recipient: m.recipient,
+      private: Boolean(m.is_private),
+      timestamp: m.created_at
+    }));
+  }
+
+  async getMessages(url) {
+    const username = url.searchParams.get("username") || "";
+
+    if (!/^[a-zA-Z0-9_]{1,24}$/.test(username)) {
+      return json({ error: "Valid username required" }, 400);
+    }
 
     return json({
       success: true,
-      messages: messages.reverse().map(m => ({
-        id: m.id,
-        username: m.username,
-        message: m.message,
-        recipient: m.recipient,
-        private: Boolean(m.is_private),
-        timestamp: m.created_at
-      }))
+      messages: this.getHistory(username)
     });
   }
 }
@@ -175,58 +296,44 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: corsHeaders
-      });
+      return new Response(null, { headers: corsHeaders });
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
       return json({
         status: "online",
         project: "Nothing Panel",
-        database: "SQLite Durable Objects"
+        database: "SQLite Durable Objects",
+        websocket: true
       });
     }
 
-    if (request.method === "POST" && url.pathname === "/send") {
+    let jobId;
+
+    if (url.pathname === "/ws") {
+      jobId = url.searchParams.get("jobId");
+    } else if (url.pathname === "/send" && request.method === "POST") {
       let data;
 
       try {
-        data = await request.json();
+        data = await request.clone().json();
       } catch {
         return json({ error: "Invalid JSON" }, 400);
       }
 
-      const jobId = String(data.jobId || "");
-
-      if (!jobId || jobId.length > 128) {
-        return json({ error: "Invalid jobId" }, 400);
-      }
-
-      const room = env.CHAT_ROOM.getByName(jobId);
-
-      return room.fetch("https://chat-room/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data)
-      });
+      jobId = String(data.jobId || "");
+    } else if (url.pathname === "/messages" && request.method === "GET") {
+      jobId = url.searchParams.get("jobId");
+    } else {
+      return json({ error: "Route not found" }, 404);
     }
 
-    if (request.method === "GET" && url.pathname === "/messages") {
-      const jobId = url.searchParams.get("jobId");
-
-      if (!jobId || jobId.length > 128) {
-        return json({ error: "Invalid jobId" }, 400);
-      }
-
-      const room = env.CHAT_ROOM.getByName(jobId);
-
-      return room.fetch(
-        "https://chat-room/messages" + url.search,
-        { method: "GET" }
-      );
+    if (!jobId || jobId.length > 128) {
+      return json({ error: "Invalid jobId" }, 400);
     }
 
-    return json({ error: "Route not found" }, 404);
+    const room = env.CHAT_ROOM.getByName(jobId);
+
+    return room.fetch(request);
   }
 };
