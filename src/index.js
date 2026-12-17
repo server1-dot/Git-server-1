@@ -113,6 +113,18 @@ if (!message) {
   return { error: "Empty messages are not allowed." };
 }
 
+    const ip = getIp(request);
+
+const { success } = await env.CHAT_RATE_LIMIT.limit({
+  key: ip
+});
+
+if (!success) {
+  return json(
+    { error: "Too many requests. Try again later." },
+    429
+  );
+}
     if (/(.)\1{11,}/u.test(message)) {
   return { error: "Repeated characters detected." };
     }
