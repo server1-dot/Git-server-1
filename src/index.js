@@ -4,20 +4,20 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type",
   "Cache-Control": "no-store"
 };
-
+const DUPLICATE_WINDOW = 5000;
 const LIMITS = {
-  maxBodyBytes: 4096,
-  maxWebSocketBytes: 2048,
-  maxMessageLength: 500,
-  maxUsernameLength: 24,
+  maxBodyBytes: 2096,
+  maxWebSocketBytes: 1048,
+  maxMessageLength: 200,
+  maxUsernameLength: 20,
   maxJobIdLength: 64,
   httpRequestsPerIp: 40,
-  websocketConnectsPerIp: 10,
+  websocketConnectsPerIp: 20,
   messagesPerIp: 30,
   messagesPerUsername: 8,
-  messagesPerConnection: 5,
-  messagesPerRoom: 300,
-  maxConnectionsPerIp: 5
+  messagesPerConnection: 8,
+  messagesPerRoom: 200,
+  maxConnectionsPerIp: 9
 };
 
 function json(data, status = 200, extraHeaders = {}) {
@@ -31,9 +31,7 @@ function validUsername(value) {
   return typeof value === "string" && /^[a-zA-Z0-9_]{1,24}$/.test(value);
 }
 
-function validJobId(value) {
-  return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value);
-}
+
 
 async function hashIp(ip) {
   const bytes = new TextEncoder().encode(ip || "unknown");
@@ -100,6 +98,23 @@ export class ChatRoom {
 
     if (url.pathname === "/ws") {
       return this.connectWebSocket(request, url);
+    }
+
+    if (
+  lastMessage.text === message &&
+  Date.now() - lastMessage.time < DUPLICATE_WINDOW
+) {
+  return { error: "Duplicate message." };
+    }
+
+    message = message.trim();
+
+if (!message) {
+  return { error: "Empty messages are not allowed." };
+}
+
+    if (/(.)\1{11,}/u.test(message)) {
+  return { error: "Repeated characters detected." };
     }
 
     const ipHash = await hashIp(getIp(request));
@@ -349,7 +364,7 @@ export class ChatRoom {
     return this.sql.exec(
       `SELECT id, username, message, created_at
        FROM messages WHERE is_private = 0
-       ORDER BY id DESC LIMIT 1000`
+       ORDER BY id DESC LIMIT 100`
     ).toArray().reverse().map(m => ({
       id: m.id,
       username: m.username,
@@ -374,12 +389,16 @@ export class ChatRoom {
   }
 }
 
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, {
+        status: 204,
+        headers: CORS_HEADERS
+      });
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
@@ -392,31 +411,18 @@ export default {
       });
     }
 
-    let jobId;
-    if (url.pathname === "/ws" && request.method === "GET") {
-      jobId = url.searchParams.get("jobId") || "";
-    } else if (url.pathname === "/send" && request.method === "POST") {
-      const length = Number(request.headers.get("Content-Length") || 0);
-      if (length > LIMITS.maxBodyBytes) return json({ error: "Request body too large" }, 413);
-      let raw;
-      try { raw = await request.clone().text(); }
-      catch { return json({ error: "Invalid request body" }, 400); }
-      if (new TextEncoder().encode(raw).length > LIMITS.maxBodyBytes) {
-        return json({ error: "Request body too large" }, 413);
-      }
-      let data;
-      try { data = JSON.parse(raw); }
-      catch { return json({ error: "Invalid JSON" }, 400); }
-      jobId = data?.jobId || "";
-    } else if (url.pathname === "/messages" && request.method === "GET") {
-      jobId = url.searchParams.get("jobId") || "";
-    } else {
+    const allowed =
+      (url.pathname === "/ws" && request.method === "GET") ||
+      (url.pathname === "/send" && request.method === "POST") ||
+      (url.pathname === "/messages" && request.method === "GET");
+
+    if (!allowed) {
       return json({ error: "Route not found" }, 404);
     }
 
-    if (!validJobId(jobId)) return json({ error: "Invalid jobId" }, 400);
+    // Every request uses the same fixed global room.
+    const room = env.CHAT_ROOM.getByName("GLOBAL");
 
-    const room = env.CHAT_ROOM.getByName(jobId);
     return room.fetch(request);
   }
 };
