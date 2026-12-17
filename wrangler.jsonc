@@ -1,19 +1,21 @@
 
 {
-"ratelimits": [
-  {
-    "name": "CHAT_RATE_LIMIT",
-    "namespace_id": "1001",
-    "simple": {
-      "limit": 60,
-      "period": 10
-    }
-  }
-],
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "server1",
   "main": "src/index.js",
   "compatibility_date": "2026-12-17",
+
+  "ratelimits": [
+    {
+      "name": "CHAT_RATE_LIMIT",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 60,
+        "period": 10
+      }
+    }
+  ],
+
   "durable_objects": {
     "bindings": [
       {
@@ -22,10 +24,11 @@
       }
     ]
   },
-  "exports": {
-    "ChatRoom": {
-      "type": "durable-object",
-      "storage": "sqlite"
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ChatRoom"]
     }
-  }
+  ]
 }
