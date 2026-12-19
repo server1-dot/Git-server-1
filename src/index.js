@@ -6,17 +6,21 @@ const CORS_HEADERS = {
 };
 
 const LIMITS = {
-  maxBodyBytes: 2096,
-  maxWebSocketBytes: 1048,
+  maxBodyBytes: 4096,
+  maxWebSocketBytes: 4096,
   maxMessageLength: 200,
   maxUsernameLength: 24,
   maxDisplayNameLength: 40,
   maxJobIdLength: 64,
+  maxRemoteEventLength: 64,
+  maxRemoteArgs: 10,
+  maxRemoteArgStringLength: 200,
   httpRequestsPerIp: 40,
   websocketConnectsPerIp: 20,
   messagesPerIp: 30,
   messagesPerUsername: 8,
   messagesPerConnection: 8,
+  remoteEventsPerConnection: 5,
   messagesPerRoom: 200,
   maxConnectionsPerIp: 9,
   duplicateWindowMs: 5000,
@@ -63,6 +67,25 @@ async function hashIp(ip) {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+function sanitizeRemoteArgs(args) {
+  if (args === undefined) return [];
+  if (!Array.isArray(args) || args.length > LIMITS.maxRemoteArgs) return null;
+
+  const clean = [];
+  for (const item of args) {
+    const t = typeof item;
+    if (item === null || t === "boolean" || t === "number") {
+      if (t === "number" && !Number.isFinite(item)) return null;
+      clean.push(item);
+    } else if (t === "string") {
+      clean.push(item.slice(0, LIMITS.maxRemoteArgStringLength));
+    } else {
+      return null;
+    }
+  }
+  return clean;
 }
 
 async function readLimitedBody(request, maxBytes) {
@@ -114,7 +137,6 @@ export class ChatRoom {
       )
     `);
 
-    // Safe migration for existing SQLite Durable Objects
     try {
       this.sql.exec("ALTER TABLE messages ADD COLUMN display_name TEXT");
     } catch {}
@@ -297,14 +319,8 @@ export class ChatRoom {
       return;
     }
 
-    if (!data || typeof data !== "object" || Array.isArray(data) || data.type !== "send") {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
       this.sendSocketError(ws, "Invalid packet");
-      return;
-    }
-
-    const allowedKeys = ["type", "message", "recipient", "displayName"];
-    if (Object.keys(data).some((key) => !allowedKeys.includes(key))) {
-      this.sendSocketError(ws, "Unexpected packet fields");
       return;
     }
 
@@ -312,6 +328,60 @@ export class ChatRoom {
     if (!attachment?.username || !attachment?.ipHash || !attachment?.connectionId) {
       this.sendSocketError(ws, "Invalid connection");
       try { ws.close(1008, "Invalid connection"); } catch {}
+      return;
+    }
+
+    if (data.type === "remote") {
+      const allowedKeys = ["type", "event", "args", "displayName"];
+      if (Object.keys(data).some((key) => !allowedKeys.includes(key))) {
+        this.sendSocketError(ws, "Unexpected packet fields");
+        return;
+      }
+
+      if (
+        typeof data.event !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,64}$/.test(data.event)
+      ) {
+        this.sendSocketError(ws, "Invalid remote event name");
+        return;
+      }
+
+      const cleanArgs = sanitizeRemoteArgs(data.args);
+      if (!cleanArgs) {
+        this.sendSocketError(ws, "Invalid remote args");
+        return;
+      }
+
+      const allowed = await this.takeLimit(
+        "remote-conn",
+        attachment.connectionId,
+        LIMITS.remoteEventsPerConnection,
+        10000
+      );
+      if (!allowed) {
+        this.sendSocketError(ws, "Remote rate limit exceeded");
+        return;
+      }
+
+      this.broadcastRaw({
+        type: "remote",
+        event: data.event,
+        username: attachment.username,
+        displayName: sanitizeDisplayName(data.displayName, attachment.username),
+        args: cleanArgs,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (data.type !== "send") {
+      this.sendSocketError(ws, "Invalid packet");
+      return;
+    }
+
+    const allowedKeys = ["type", "message", "recipient", "displayName"];
+    if (Object.keys(data).some((key) => !allowedKeys.includes(key))) {
+      this.sendSocketError(ws, "Unexpected packet fields");
       return;
     }
 
@@ -498,7 +568,11 @@ export class ChatRoom {
   }
 
   broadcast(message) {
-    const payload = JSON.stringify({ type: "message", message });
+    this.broadcastRaw({ type: "message", message });
+  }
+
+  broadcastRaw(payloadObj) {
+    const payload = JSON.stringify(payloadObj);
     for (const ws of this.ctx.getWebSockets()) {
       try { ws.send(payload); } catch {}
     }
