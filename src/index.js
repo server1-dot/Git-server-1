@@ -332,7 +332,13 @@ export class ChatRoom {
     }
 
     if (data.type === "remote") {
-      const allowedKeys = ["type", "event", "args", "displayName"];
+      const allowedKeys = [
+  "type",
+  "event",
+  "args",
+  "username",
+  "displayName"
+];
       if (Object.keys(data).some((key) => !allowedKeys.includes(key))) {
         this.sendSocketError(ws, "Unexpected packet fields");
         return;
