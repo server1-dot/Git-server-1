@@ -1,3 +1,7 @@
+// Nothing Panel - Worker v2
+// Goal of this version: almost ZERO database reads when a player connects,
+// and the WebSocket keeps working even if the database is over its free limit.
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -24,18 +28,17 @@ const LIMITS = {
   messagesPerRoom: 200,
   maxConnectionsPerIp: 9,
   duplicateWindowMs: 5000,
-  staleConnectionMs: 2 * 60 * 60 * 1000,
-  historyLimit: 100,
+  historyLimit: 30,
   retainedMessages: 1000,
 
-  // --- Visual sync limits (new) ---
+  // Visual sync
   maxVisualsPerOwner: 8,
   maxVisualsTotal: 200,
   maxVisualNameLength: 32,
-  pendingLoadMs: 30 * 1000,          // a "load" is only paired with a "visual" if it came within 30s
-  visualAddsPerOwner: 12,            // per owner, per minute
-  ownerOfflineGraceMs: 60 * 1000,    // owner gets 60s to reconnect before their visuals are removed
-  visualMaxAgeMs: 12 * 60 * 60 * 1000, // safety net: nothing stays forever
+  pendingLoadMs: 30 * 1000,
+  visualAddsPerOwner: 12,
+  ownerOfflineGraceMs: 60 * 1000,
+  visualMaxAgeMs: 12 * 60 * 60 * 1000,
 };
 
 const VISUAL_NAME_RE = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -44,10 +47,7 @@ const PASTE_ID_RE = /^[a-zA-Z0-9]{6,16}$/;
 function json(data, status = 200, extraHeaders = {}) {
   return Response.json(data, {
     status,
-    headers: {
-      ...CORS_HEADERS,
-      ...extraHeaders,
-    },
+    headers: { ...CORS_HEADERS, ...extraHeaders },
   });
 }
 
@@ -135,69 +135,45 @@ export class ChatRoom {
     this.ctx = ctx;
     this.env = env;
     this.sql = ctx.storage.sql;
+
+    // Things we now keep in MEMORY instead of the database (no reads, no writes):
+    this.buckets = new Map();        // rate limit counters
+    this.recentMessages = new Map(); // duplicate-message check
     this.operationCount = 0;
+    this.historyCache = null;        // last chat messages
+    this.visualCache = null;         // active visuals list
 
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL,
-        display_name TEXT,
-        message TEXT NOT NULL,
-        recipient TEXT,
-        is_private INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL
-      )
-    `);
-
+    // Create tables. If the database is over its limit this may fail;
+    // that is fine because the tables already exist, so we just carry on.
     try {
-      this.sql.exec("ALTER TABLE messages ADD COLUMN display_name TEXT");
-    } catch {}
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT NOT NULL,
+          display_name TEXT,
+          message TEXT NOT NULL,
+          recipient TEXT,
+          is_private INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL
+        )
+      `);
+      try { this.sql.exec("ALTER TABLE messages ADD COLUMN display_name TEXT"); } catch {}
 
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS rate_buckets (
-        scope TEXT NOT NULL,
-        bucket_key TEXT NOT NULL,
-        bucket_start INTEGER NOT NULL,
-        hits INTEGER NOT NULL,
-        PRIMARY KEY (scope, bucket_key, bucket_start)
-      )
-    `);
-
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS connections (
-        connection_id TEXT PRIMARY KEY,
-        ip_hash TEXT NOT NULL,
-        username TEXT NOT NULL,
-        connected_at INTEGER NOT NULL
-      )
-    `);
-
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS recent_messages (
-        ip_hash TEXT NOT NULL,
-        message TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      )
-    `);
-
-    // Active visuals (new). One row = one visual that late joiners should see.
-    // UNIQUE(owner, visual_name) is what stops duplicates. NOCASE = "Bob" and "bob" are the same.
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS visuals (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        owner TEXT NOT NULL COLLATE NOCASE,
-        display_name TEXT,
-        visual_name TEXT NOT NULL COLLATE NOCASE,
-        paste_id TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        owner_offline_at INTEGER,
-        UNIQUE (owner, visual_name)
-      )
-    `);
-
-    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_created ON messages(created_at)");
-    this.sql.exec("CREATE INDEX IF NOT EXISTS connections_ip ON connections(ip_hash)");
-    this.sql.exec("CREATE INDEX IF NOT EXISTS recent_messages_lookup ON recent_messages(ip_hash, message, created_at)");
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS visuals (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner TEXT NOT NULL COLLATE NOCASE,
+          display_name TEXT,
+          visual_name TEXT NOT NULL COLLATE NOCASE,
+          paste_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          owner_offline_at INTEGER,
+          UNIQUE (owner, visual_name)
+        )
+      `);
+    } catch (err) {
+      console.error("schema setup skipped:", err && err.message);
+    }
   }
 
   async fetch(request) {
@@ -234,38 +210,47 @@ export class ChatRoom {
     return json({ success: true, messages: this.getPublicHistory() });
   }
 
+  // Rate limiter in MEMORY. (Before, every check read and wrote the database.)
   async takeLimit(scope, key, limit, windowMs) {
     const now = Date.now();
-    const bucketStart = Math.floor(now / windowMs) * windowMs;
+    const mapKey = scope + "|" + key;
 
-    const row = this.sql
-      .exec(
-        `SELECT hits FROM rate_buckets
-         WHERE scope = ? AND bucket_key = ? AND bucket_start = ?`,
-        scope,
-        key,
-        bucketStart
-      )
-      .toArray()[0];
-
-    if ((row?.hits || 0) >= limit) return false;
-
-    this.sql.exec(
-      `INSERT INTO rate_buckets (scope, bucket_key, bucket_start, hits)
-       VALUES (?, ?, ?, 1)
-       ON CONFLICT(scope, bucket_key, bucket_start)
-       DO UPDATE SET hits = hits + 1`,
-      scope,
-      key,
-      bucketStart
-    );
+    let bucket = this.buckets.get(mapKey);
+    if (!bucket || now - bucket.start >= windowMs) {
+      bucket = { start: now, hits: 0, windowMs };
+      this.buckets.set(mapKey, bucket);
+    }
+    if (bucket.hits >= limit) return false;
+    bucket.hits++;
 
     this.operationCount++;
-    if (this.operationCount % 100 === 0) {
-      this.sql.exec("DELETE FROM rate_buckets WHERE bucket_start < ?", now - 120000);
-      this.sql.exec("DELETE FROM recent_messages WHERE created_at < ?", now - 60000);
+    if (this.operationCount % 200 === 0) {
+      for (const [k, b] of this.buckets) {
+        if (now - b.start >= b.windowMs) this.buckets.delete(k);
+      }
+      for (const [k, t] of this.recentMessages) {
+        if (now - t > 60000) this.recentMessages.delete(k);
+      }
     }
     return true;
+  }
+
+  // Runs a write and tells how many rows it changed (undefined if unknown).
+  writeCount(query, ...bindings) {
+    const cursor = this.sql.exec(query, ...bindings);
+    cursor.toArray();
+    return cursor.rowsWritten;
+  }
+
+  // Counts this IP's open sockets from memory (no database).
+  countSocketsForIp(ipHash) {
+    let n = 0;
+    for (const w of this.ctx.getWebSockets()) {
+      try {
+        if (w.deserializeAttachment()?.ipHash === ipHash) n++;
+      } catch {}
+    }
+    return n;
   }
 
   async connectWebSocket(request, url) {
@@ -286,17 +271,7 @@ export class ChatRoom {
       return json({ error: "Too many connection attempts" }, 429, { "Retry-After": "60" });
     }
 
-    const now = Date.now();
-    this.sql.exec(
-      "DELETE FROM connections WHERE connected_at < ?",
-      now - LIMITS.staleConnectionMs
-    );
-
-    const active = this.sql
-      .exec("SELECT COUNT(*) AS total FROM connections WHERE ip_hash = ?", ipHash)
-      .toArray()[0].total;
-
-    if (active >= LIMITS.maxConnectionsPerIp) {
+    if (this.countSocketsForIp(ipHash) >= LIMITS.maxConnectionsPerIp) {
       return json({ error: "Connection limit reached" }, 429);
     }
 
@@ -305,26 +280,22 @@ export class ChatRoom {
     const server = pair[1];
     const connectionId = crypto.randomUUID();
 
-    this.sql.exec(
-      `INSERT INTO connections (connection_id, ip_hash, username, connected_at)
-       VALUES (?, ?, ?, ?)`,
-      connectionId,
-      ipHash,
-      username,
-      now
-    );
-
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ username, ipHash, connectionId });
+
     server.send(JSON.stringify({ type: "history", messages: this.getPublicHistory() }));
 
     // Owner is back: cancel any "owner left" countdown on their visuals.
-    this.sql.exec(
-      "UPDATE visuals SET owner_offline_at = NULL WHERE owner = ? AND owner_offline_at IS NOT NULL",
-      username
-    );
+    try {
+      const changed = this.writeCount(
+        "UPDATE visuals SET owner_offline_at = NULL WHERE owner = ? AND owner_offline_at IS NOT NULL",
+        username
+      );
+      if (changed === undefined || changed > 0) this.visualCache = null;
+    } catch (err) {
+      console.error("owner-online update failed:", err && err.message);
+    }
 
-    // Tell the new client about every active visual (old clients just ignore this packet type).
     server.send(JSON.stringify({ type: "visual_sync", visuals: this.getActiveVisuals() }));
 
     return new Response(null, { status: 101, webSocket: client });
@@ -368,13 +339,7 @@ export class ChatRoom {
     }
 
     if (data.type === "remote") {
-      const allowedKeys = [
-  "type",
-  "event",
-  "args",
-  "username",
-  "displayName"
-];
+      const allowedKeys = ["type", "event", "args", "username", "displayName"];
       if (Object.keys(data).some((key) => !allowedKeys.includes(key))) {
         this.sendSocketError(ws, "Unexpected packet fields");
         return;
@@ -408,14 +373,17 @@ export class ChatRoom {
       const eventName = data.event.toLowerCase();
       const displayName = sanitizeDisplayName(data.displayName, attachment.username);
 
-      // NEW: removal request. Handled by the server, never forwarded as a normal remote.
+      // Removal request: handled by the server, never forwarded as a normal remote.
       if (eventName === "visual_remove") {
-        this.removeVisuals(ws, attachment, cleanArgs);
+        try {
+          this.removeVisuals(ws, attachment, cleanArgs);
+        } catch (err) {
+          console.error("removeVisuals failed:", err && err.message);
+        }
         return;
       }
 
-      // NEW: remember the PasteID from "load" so the next "visual" can be paired with it.
-      // Stored on the socket itself (no database write).
+      // Remember the PasteID from "load" so the next "visual" can be paired with it.
       if (eventName === "load") {
         const pasteId = cleanArgs[0];
         if (typeof pasteId === "string" && PASTE_ID_RE.test(pasteId)) {
@@ -433,9 +401,13 @@ export class ChatRoom {
         timestamp: Date.now(),
       });
 
-      // NEW: after the old broadcast, save the visual so late joiners get it.
+      // Save the visual for late joiners. If the database fails, live visuals still work.
       if (eventName === "visual") {
-        await this.recordVisual(ws, attachment, cleanArgs, displayName);
+        try {
+          await this.recordVisual(ws, attachment, cleanArgs, displayName);
+        } catch (err) {
+          console.error("recordVisual failed:", err && err.message);
+        }
       }
       return;
     }
@@ -531,58 +503,53 @@ export class ChatRoom {
       }
     }
 
-    const duplicate = this.sql
-      .exec(
-        `SELECT created_at FROM recent_messages
-         WHERE ip_hash = ? AND message = ? AND created_at > ?
-         LIMIT 1`,
-        actorIp,
-        cleanMessage,
-        now - LIMITS.duplicateWindowMs
-      )
-      .toArray()[0];
-
-    if (duplicate) {
+    // Duplicate check in memory.
+    const dupKey = actorIp + "|" + cleanMessage;
+    const lastSeen = this.recentMessages.get(dupKey);
+    if (lastSeen && now - lastSeen < LIMITS.duplicateWindowMs) {
       return { success: false, status: 429, error: "Duplicate message" };
     }
+    this.recentMessages.set(dupKey, now);
 
-    const inserted = this.sql
-      .exec(
-        `INSERT INTO messages (username, display_name, message, recipient, is_private, created_at)
-         VALUES (?, ?, ?, NULL, 0, ?)
-         RETURNING id`,
-        username,
-        resolvedDisplayName,
-        cleanMessage,
-        now
-      )
-      .toArray()[0];
+    let inserted;
+    try {
+      inserted = this.sql
+        .exec(
+          `INSERT INTO messages (username, display_name, message, recipient, is_private, created_at)
+           VALUES (?, ?, ?, NULL, 0, ?)
+           RETURNING id`,
+          username,
+          resolvedDisplayName,
+          cleanMessage,
+          now
+        )
+        .toArray()[0];
 
-    this.sql.exec(
-      "INSERT INTO recent_messages (ip_hash, message, created_at) VALUES (?, ?, ?)",
-      actorIp,
-      cleanMessage,
-      now
-    );
+      // Cheap cleanup: delete the one old row that just fell out of the window (primary key lookup).
+      this.sql.exec("DELETE FROM messages WHERE id <= ?", inserted.id - LIMITS.retainedMessages);
+    } catch (err) {
+      console.error("message save failed:", err && err.message);
+      if (!inserted) {
+        return { success: false, status: 503, error: "Server busy, try again later" };
+      }
+    }
 
-    this.sql.exec(
-      `DELETE FROM messages
-       WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT ?)`,
-      LIMITS.retainedMessages
-    );
-
-    return {
-      success: true,
-      message: {
-        id: inserted.id,
-        username,
-        displayName: resolvedDisplayName,
-        message: cleanMessage,
-        recipient: null,
-        private: false,
-        timestamp: now,
-      },
+    const publicMessage = {
+      id: inserted.id,
+      username,
+      displayName: resolvedDisplayName,
+      message: cleanMessage,
+      recipient: null,
+      private: false,
+      timestamp: now,
     };
+
+    if (this.historyCache) {
+      this.historyCache.push(publicMessage);
+      if (this.historyCache.length > LIMITS.historyLimit) this.historyCache.shift();
+    }
+
+    return { success: true, message: publicMessage };
   }
 
   async sendHTTP(request, ipHash) {
@@ -634,17 +601,15 @@ export class ChatRoom {
   }
 
   // ---------------------------------------------------------------
-  // VISUAL STATE (new)
+  // VISUAL STATE
   // ---------------------------------------------------------------
 
-  // Called after a "visual" remote event. Saves it and tells clients (VISUAL_ADD).
   async recordVisual(ws, attachment, args, displayName) {
     const visualName = args[0];
     if (typeof visualName !== "string" || !VISUAL_NAME_RE.test(visualName)) {
-      return; // old-style broadcast already happened; we just don't save weird names
+      return;
     }
 
-    // Find the PasteID: the recent "load" from this socket, or the one we already saved.
     const owner = attachment.username;
     const pending = attachment.pendingLoad;
     let pasteId = null;
@@ -661,7 +626,7 @@ export class ChatRoom {
       .toArray()[0];
 
     if (!pasteId && existing) pasteId = existing.paste_id;
-    if (!pasteId) return; // nothing to rebuild it from
+    if (!pasteId) return;
 
     // Same visual, same paste: nothing changed, so no write and no message.
     if (existing && existing.paste_id === pasteId) return;
@@ -673,13 +638,18 @@ export class ChatRoom {
 
     let id;
     if (existing) {
-      // Same owner + same visual name, new paste: update the row.
       this.sql.exec("UPDATE visuals SET paste_id = ?, created_at = ? WHERE id = ?", pasteId, Date.now(), existing.id);
       id = existing.id;
     } else {
-      const mine = this.sql.exec("SELECT COUNT(*) AS n FROM visuals WHERE owner = ?", owner).toArray()[0].n;
-      const total = this.sql.exec("SELECT COUNT(*) AS n FROM visuals").toArray()[0].n;
-      if (mine >= LIMITS.maxVisualsPerOwner || total >= LIMITS.maxVisualsTotal) {
+      const counts = this.sql
+        .exec(
+          `SELECT
+             (SELECT COUNT(*) FROM visuals WHERE owner = ?) AS mine,
+             (SELECT COUNT(*) FROM visuals) AS total`,
+          owner
+        )
+        .toArray()[0];
+      if (counts.mine >= LIMITS.maxVisualsPerOwner || counts.total >= LIMITS.maxVisualsTotal) {
         this.sendSocketError(ws, "Too many active visuals");
         return;
       }
@@ -693,14 +663,13 @@ export class ChatRoom {
       await this.scheduleVisualCleanup();
     }
 
+    this.visualCache = null;
     this.broadcastRaw({
       type: "visual_add",
       visual: { id, owner, displayName, name: visualName, pasteId, timestamp: Date.now() },
     });
   }
 
-  // "visual_remove" request. The owner comes from the server-side connection data,
-  // so a client can only ever delete its own visuals. Name "*" = all of mine.
   removeVisuals(ws, attachment, args) {
     const owner = attachment.username;
     const name = typeof args[0] === "string" ? args[0] : "";
@@ -722,10 +691,10 @@ export class ChatRoom {
       return;
     }
 
+    if (rows.length) this.visualCache = null;
     this.broadcastRemoved(rows);
   }
 
-  // One message for any number of removed visuals.
   broadcastRemoved(rows) {
     if (!rows.length) return;
     this.broadcastRaw({
@@ -734,29 +703,37 @@ export class ChatRoom {
     });
   }
 
-  // Visuals whose owner is currently online. This is what new clients receive.
+  // Active visuals whose owner is online. Cached in memory: the database is only
+  // read after something changed, not on every connection.
   getActiveVisuals() {
-    return this.sql
-      .exec(
-        `SELECT id, owner, display_name, visual_name, paste_id, created_at
-         FROM visuals
-         WHERE owner_offline_at IS NULL
-         ORDER BY id ASC
-         LIMIT ?`,
-        LIMITS.maxVisualsTotal
-      )
-      .toArray()
-      .map((v) => ({
-        id: v.id,
-        owner: v.owner,
-        displayName: v.display_name || v.owner,
-        name: v.visual_name,
-        pasteId: v.paste_id,
-        timestamp: v.created_at,
-      }));
+    if (this.visualCache) return this.visualCache;
+    try {
+      const list = this.sql
+        .exec(
+          `SELECT id, owner, display_name, visual_name, paste_id, created_at
+           FROM visuals
+           WHERE owner_offline_at IS NULL
+           ORDER BY id ASC
+           LIMIT ?`,
+          LIMITS.maxVisualsTotal
+        )
+        .toArray()
+        .map((v) => ({
+          id: v.id,
+          owner: v.owner,
+          displayName: v.display_name || v.owner,
+          name: v.visual_name,
+          pasteId: v.paste_id,
+          timestamp: v.created_at,
+        }));
+      this.visualCache = list;
+      return list;
+    } catch (err) {
+      console.error("visual list failed:", err && err.message);
+      return [];
+    }
   }
 
-  // Sets one Durable Object alarm for the earliest thing that needs cleaning up.
   async scheduleVisualCleanup() {
     const row = this.sql
       .exec(
@@ -774,7 +751,6 @@ export class ChatRoom {
     await this.ctx.storage.setAlarm(Math.max(Math.min(...dues), Date.now() + 1000));
   }
 
-  // Runs by itself when the alarm time comes.
   async alarm() {
     const now = Date.now();
     const rows = this.sql
@@ -787,6 +763,7 @@ export class ChatRoom {
         now - LIMITS.visualMaxAgeMs
       )
       .toArray();
+    if (rows.length) this.visualCache = null;
     this.broadcastRemoved(rows);
     await this.scheduleVisualCleanup();
   }
@@ -802,63 +779,72 @@ export class ChatRoom {
     }
   }
 
+  // Chat history, loaded from the database ONCE and then kept in memory.
   getPublicHistory() {
-    return this.sql
-      .exec(
-        `SELECT id, username, display_name, message, created_at
-         FROM messages
-         WHERE is_private = 0
-         ORDER BY id DESC
-         LIMIT ?`,
-        LIMITS.historyLimit
-      )
-      .toArray()
-      .reverse()
-      .map((m) => ({
-        id: m.id,
-        username: m.username,
-        displayName: m.display_name || m.username,
-        message: m.message,
-        recipient: null,
-        private: false,
-        timestamp: m.created_at,
-      }));
+    if (this.historyCache) return this.historyCache;
+    try {
+      const list = this.sql
+        .exec(
+          `SELECT id, username, display_name, message, created_at
+           FROM messages
+           WHERE is_private = 0
+           ORDER BY id DESC
+           LIMIT ?`,
+          LIMITS.historyLimit
+        )
+        .toArray()
+        .reverse()
+        .map((m) => ({
+          id: m.id,
+          username: m.username,
+          displayName: m.display_name || m.username,
+          message: m.message,
+          recipient: null,
+          private: false,
+          timestamp: m.created_at,
+        }));
+      this.historyCache = list;
+      return list;
+    } catch (err) {
+      console.error("history load failed:", err && err.message);
+      return [];
+    }
   }
 
   async webSocketClose(ws) {
     try {
       const attachment = ws.deserializeAttachment();
-      if (attachment?.connectionId) {
-        this.sql.exec("DELETE FROM connections WHERE connection_id = ?", attachment.connectionId);
-      }
+      if (!attachment?.username) return;
 
-      // NEW: if this was the owner's LAST open socket (a player can have a sender socket
-      // and a listener socket), start the countdown to remove their visuals.
-      if (attachment?.username) {
-        const me = attachment.username.toLowerCase();
-        const stillOnline = this.ctx.getWebSockets().some((other) => {
-          try {
-            const a = other.deserializeAttachment();
-            return (
-              a?.connectionId &&
-              a.connectionId !== attachment.connectionId &&
-              a.username.toLowerCase() === me
-            );
-          } catch {
-            return false;
-          }
-        });
-
-        if (!stillOnline) {
-          this.sql.exec(
-            "UPDATE visuals SET owner_offline_at = ? WHERE owner = ? AND owner_offline_at IS NULL",
-            Date.now(),
-            attachment.username
+      // If this was the owner's LAST open socket (sender + listener = 2 sockets),
+      // start the countdown to remove their visuals.
+      const me = attachment.username.toLowerCase();
+      const stillOnline = this.ctx.getWebSockets().some((other) => {
+        try {
+          const a = other.deserializeAttachment();
+          return (
+            a?.connectionId &&
+            a.connectionId !== attachment.connectionId &&
+            a.username.toLowerCase() === me
           );
-          await this.scheduleVisualCleanup();
+        } catch {
+          return false;
         }
+      });
+      if (stillOnline) return;
+
+      const changed = this.writeCount(
+        "UPDATE visuals SET owner_offline_at = ? WHERE owner = ? AND owner_offline_at IS NULL",
+        Date.now(),
+        attachment.username
+      );
+      if (changed === undefined || changed > 0) {
+        this.visualCache = null;
+        await this.scheduleVisualCleanup();
       }
-    } catch {}
+    } catch (err) {
+      console.error("close handling failed:", err && err.message);
+    }
   }
 
   async webSocketError(ws) {
@@ -891,13 +877,28 @@ export default {
 
     if (!allowed) return json({ error: "Route not found" }, 404);
 
+    // Cheap checks BEFORE touching the Durable Object, so junk requests cost nothing.
+    if (url.pathname === "/ws") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return json({ error: "WebSocket upgrade required" }, 426);
+      }
+      if (!validUsername(url.searchParams.get("username") || "")) {
+        return json({ error: "Invalid username" }, 400);
+      }
+    }
+
     const ip = getIp(request);
     const { success } = await env.CHAT_RATE_LIMIT.limit({ key: ip });
     if (!success) {
       return json({ error: "Too many requests. Try again later." }, 429, { "Retry-After": "10" });
     }
 
-    const room = env.CHAT_ROOM.getByName("GLOBAL");
-    return room.fetch(request);
+    try {
+      const room = env.CHAT_ROOM.getByName("GLOBAL");
+      return await room.fetch(request);
+    } catch (err) {
+      console.error("room error:", err && err.message);
+      return json({ error: "Server busy. Try again later." }, 503, { "Retry-After": "60" });
+    }
   },
 };
