@@ -5,6 +5,16 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-17",
 
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "persist": true,
+      "head_sampling_rate": 1
+    }
+  },
+
   "ratelimits": [
     {
       "name": "CHAT_RATE_LIMIT",
