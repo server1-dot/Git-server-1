@@ -69,6 +69,15 @@ function sanitizeDisplayName(value, fallbackUsername) {
   return cleaned || fallbackUsername;
 }
 
+function sanitizeJobId(value) {
+  if (typeof value !== "string") return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F<>]/g, "")
+    .trim()
+    .slice(0, LIMITS.maxJobIdLength);
+  return cleaned || null;
+}
+
 function getIp(request) {
   return request.headers.get("CF-Connecting-IP") || "unknown";
 }
@@ -151,6 +160,7 @@ export class ChatRoom {
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           username TEXT NOT NULL,
           display_name TEXT,
+          job_id TEXT,
           message TEXT NOT NULL,
           recipient TEXT,
           is_private INTEGER NOT NULL DEFAULT 0,
@@ -158,6 +168,7 @@ export class ChatRoom {
         )
       `);
       try { this.sql.exec("ALTER TABLE messages ADD COLUMN display_name TEXT"); } catch {}
+      try { this.sql.exec("ALTER TABLE messages ADD COLUMN job_id TEXT"); } catch {}
 
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS visuals (
@@ -266,6 +277,12 @@ export class ChatRoom {
       return json({ error: "Invalid username" }, 400);
     }
 
+    const rawJobId = url.searchParams.get("jobId");
+    if (rawJobId !== null && rawJobId.length > LIMITS.maxJobIdLength) {
+      return json({ error: "Invalid jobId" }, 400);
+    }
+    const jobId = sanitizeJobId(rawJobId);
+
     const ipHash = await hashIp(getIp(request));
     if (!(await this.takeLimit("ws-connect", ipHash, LIMITS.websocketConnectsPerIp, 60000))) {
       return json({ error: "Too many connection attempts" }, 429, { "Retry-After": "60" });
@@ -281,7 +298,7 @@ export class ChatRoom {
     const connectionId = crypto.randomUUID();
 
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ username, ipHash, connectionId });
+    server.serializeAttachment({ username, ipHash, connectionId, jobId });
 
     server.send(JSON.stringify({ type: "history", messages: this.getPublicHistory() }));
 
@@ -417,15 +434,23 @@ export class ChatRoom {
       return;
     }
 
-    const allowedKeys = ["type", "message", "recipient", "displayName"];
+    const allowedKeys = ["type", "message", "recipient", "displayName", "jobId"];
     if (Object.keys(data).some((key) => !allowedKeys.includes(key))) {
       this.sendSocketError(ws, "Unexpected packet fields");
       return;
     }
 
+    if (data.jobId !== undefined && (typeof data.jobId !== "string" || data.jobId.length > LIMITS.maxJobIdLength)) {
+      this.sendSocketError(ws, "Invalid jobId");
+      return;
+    }
+
+    const jobId = data.jobId !== undefined ? sanitizeJobId(data.jobId) : (attachment.jobId || null);
+
     const result = await this.createMessage({
       username: attachment.username,
       displayName: data.displayName,
+      jobId,
       message: data.message,
       recipient: data.recipient || "",
       ipHash: attachment.ipHash,
@@ -449,6 +474,7 @@ export class ChatRoom {
   async createMessage({
     username,
     displayName,
+    jobId = null,
     message,
     recipient = "",
     ipHash,
@@ -485,6 +511,7 @@ export class ChatRoom {
     }
 
     const resolvedDisplayName = sanitizeDisplayName(displayName, username);
+    const resolvedJobId = sanitizeJobId(jobId);
     const actorIp = ipHash || "http-unknown";
     const now = Date.now();
 
@@ -515,11 +542,12 @@ export class ChatRoom {
     try {
       inserted = this.sql
         .exec(
-          `INSERT INTO messages (username, display_name, message, recipient, is_private, created_at)
-           VALUES (?, ?, ?, NULL, 0, ?)
+          `INSERT INTO messages (username, display_name, job_id, message, recipient, is_private, created_at)
+           VALUES (?, ?, ?, ?, NULL, 0, ?)
            RETURNING id`,
           username,
           resolvedDisplayName,
+          resolvedJobId,
           cleanMessage,
           now
         )
@@ -538,6 +566,7 @@ export class ChatRoom {
       id: inserted.id,
       username,
       displayName: resolvedDisplayName,
+      jobId: resolvedJobId,
       message: cleanMessage,
       recipient: null,
       private: false,
@@ -586,6 +615,7 @@ export class ChatRoom {
     const result = await this.createMessage({
       username: data.username,
       displayName: data.displayName,
+      jobId: sanitizeJobId(data.jobId),
       message: data.message,
       recipient: data.recipient || "",
       ipHash,
@@ -785,7 +815,7 @@ export class ChatRoom {
     try {
       const list = this.sql
         .exec(
-          `SELECT id, username, display_name, message, created_at
+          `SELECT id, username, display_name, job_id, message, created_at
            FROM messages
            WHERE is_private = 0
            ORDER BY id DESC
@@ -798,6 +828,7 @@ export class ChatRoom {
           id: m.id,
           username: m.username,
           displayName: m.display_name || m.username,
+          jobId: m.job_id || null,
           message: m.message,
           recipient: null,
           private: false,
